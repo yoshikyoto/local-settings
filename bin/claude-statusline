@@ -1,0 +1,42 @@
+#!/bin/bash
+# Claude Code の statusline を表示するスクリプト。
+# Claude Code から標準入力でセッション情報の JSON を受け取り、次の 2 行を出力する。
+#   1 行目: 接続先（またはアカウント） | 作業ディレクトリ
+#   2 行目: モデル (effort) | コンテキスト使用率 | 5 時間枠の利用率 | 週間枠の利用率
+
+# 接続先を判定する。
+# Vertex AI → Bedrock → API キー → サブスクリプションの順に環境変数を確認する。
+if [ "${CLAUDE_CODE_USE_VERTEX:-0}" = "1" ]; then
+  account="Vertex AI${ANTHROPIC_VERTEX_PROJECT_ID:+ ($ANTHROPIC_VERTEX_PROJECT_ID)}"
+elif [ "${CLAUDE_CODE_USE_BEDROCK:-0}" = "1" ]; then
+  account="Bedrock"
+elif [ -n "$ANTHROPIC_API_KEY" ]; then
+  account="API key"
+else
+  # サブスクリプションの場合は、ログイン中のアカウントのメールアドレスを .claude.json から読む。
+  # CLAUDE_CONFIG_DIR が設定されていればその下、なければホームディレクトリの下のファイルを読む。
+  account=$(jq -r '.oauthAccount.emailAddress // "Subscription"' "${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json" 2>/dev/null)
+  account=${account:-Subscription}
+fi
+
+jq -r --arg account "$account" '
+  # パーセント値を整数にして表示する。値がなければ "-" にする。
+  def pct(x): if x == null then "-" else "\(x | floor)%" end;
+  # リセット時刻（UNIX 時間）をローカル時刻で表示する。値がなければ何も出さない。
+  def reset(t; fmt): if t == null then "" else " (\(t | strflocaltime(fmt)))" end;
+  # トークン数を k / M 単位で表示する（例: 68000 → 68k、1000000 → 1M）。
+  def tok(n): if n >= 1000000 then "\((n / 100000 | round) / 10)M" else "\(n / 1000 | round)k" end;
+  # コンテキストの使用量を「使用トークン数/上限 (使用率)」の形で表示する。
+  # 使用トークン数は直近のリクエストの入力側（input + cache 作成 + cache 読み込み）の合計とする。
+  def ctx(c):
+    if c.current_usage == null or c.context_window_size == null then pct(c.used_percentage)
+    else
+      (c.current_usage | (.input_tokens // 0) + (.cache_creation_input_tokens // 0) + (.cache_read_input_tokens // 0)) as $used
+      | "\(tok($used))/\(tok(c.context_window_size)) (\(pct(c.used_percentage // ($used * 100 / c.context_window_size))))"
+    end;
+
+  # 1 行目
+  "\($account) | \(.workspace.current_dir // .cwd // "")",
+  # 2 行目（rate_limits はサブスクリプションの場合だけ渡される）
+  "\(.model.display_name // "-")\(if .effort.level then " (\(.effort.level))" else "" end) | ctx: \(ctx(.context_window // {})) | 5h: \(pct(.rate_limits.five_hour.used_percentage))\(reset(.rate_limits.five_hour.resets_at; "%H:%M")) | 1w: \(pct(.rate_limits.seven_day.used_percentage))\(reset(.rate_limits.seven_day.resets_at; "%m/%d %H:%M"))"
+'
